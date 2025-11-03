@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Calculadora y Historial de Cortes</title>
+    <link rel="manifest" href="manifest.json">
+    <meta name="theme-color" content="#0ea5e9">
+    <link rel="icon" href="icon-192.png" type="image/png">
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+    <script type="module">
+        // NOTA IMPORTANTE:
+        // Las variables de configuración de Firebase (__firebase_config, __initial_auth_token, __app_id)
+        // son proporcionadas por el entorno de Google Canvas. Para que el historial funcione
+        // correctamente, este archivo debe ejecutarse dentro de este entorno o en un servidor
+        // web con las credenciales de Firebase configuradas manualmente.
+        // Al descargar y abrir el archivo localmente, la función de historial no funcionará.
+
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, setPersistence, browserLocalPersistence } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, addDoc, query, orderBy, onSnapshot, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Configuración global de Firebase
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+        // Variables globales para el script
+        window.db = null;
+        window.auth = null;
+        window.userId = null;
+        window.appId = appId;
+        window.isAuthReady = false;
+
+        // Formato de moneda y dimensiones (SOLO PARA VISUALIZACIÓN)
+        window.dimensionFormatter = new Intl.NumberFormat('es-CO', {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+        });
+
+        // Formato para guardar con mayor precisión (4 decimales, para la base de datos)
+        window.precisionFormatter = new Intl.NumberFormat('en-US', {
+            minimumFractionDigits: 4, // Usar 4 decimales para asegurar precisión
+            maximumFractionDigits: 4,
+            useGrouping: false
+        });
+
+        // =========================================================================
+        // FUNCIÓN DE INICIALIZACIÓN DE FIREBASE
+        // =========================================================================
+        async function initializeFirebase() {
+            if (!firebaseConfig) {
+                console.error("Firebase config is missing. Firestore history will not work.");
+                document.getElementById('systemMessage').innerHTML = '<p class="text-red-600 font-bold">Error: Falta la configuración de Firebase (Historial inactivo).</p>';
+                // Permitir que la calculadora funcione sin historial si no hay configuración
+                window.isAuthReady = true; 
+                return;
+            }
+
+            try {
+                const app = initializeApp(firebaseConfig);
+                window.db = getFirestore(app);
+                window.auth = getAuth(app);
+                setLogLevel('debug'); // Mostrar logs de debug en consola
+
+                // 1. Persistencia y Autenticación
+                await setPersistence(window.auth, browserLocalPersistence);
+
+                if (initialAuthToken) {
+                    await signInWithCustomToken(window.auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(window.auth);
+                }
+
+                // 2. Listener de estado de autenticación
+                onAuthStateChanged(window.auth, (user) => {
+                    if (user) {
+                        window.userId = user.uid;
+                        window.isAuthReady = true;
+                        console.log("Firebase Auth listo. User ID:", window.userId);
+                        window.loadCuts(); // Cargar historial una vez autenticado
+                        document.getElementById('systemMessage').innerHTML = '<p class="text-green-600 font-bold">Sistema listo.</p>';
+                    } else {
+                        window.userId = 'anonymous';
+                        window.isAuthReady = true; // Considerar listo si el login anónimo falló o no se ha intentado
+                        document.getElementById('systemMessage').innerHTML = '<p class="text-orange-600 font-bold">Sesión anónima iniciada.</p>';
+                    }
+                });
+
+            } catch (error) {
+                console.error("Error al inicializar Firebase:", error);
+                document.getElementById('systemMessage').innerHTML = '<p class="text-red-600 font-bold">Error de Firebase: ' + error.message + '</p>';
+            }
+        }
+
+        // =========================================================================
+        // LÓGICA DE FIREBASE (Guardar y Cargar)
+        // =========================================================================
+
+        // Función auxiliar para obtener los cálculos (reutilizada de calculateCuts)
+        window.getCalculatedCuts = (ancho, alto) => {
+            try {
+                const cuts = {};
+                // 1. Contramarco: Alto - 0.1 cm
+                cuts.contramarco = alto - 0.1;
+                // 2. Cabezal y Umbral: Ancho - 1.8
+                cuts.cabezalUmbral = ancho - 1.8;
+                // 3. Silla: (Ancho / 2) - 1.1
+                cuts.silla = (ancho / 2) - 1.1;
+                // 4. Intermedia: Alto - 2.2
+                cuts.intermedia = alto - 2.2;
+                // 5. Chapa y Hoja: Alto - 8.1
+                cuts.chapaHoja = alto - 8.1;
+                return cuts;
+            } catch (error) {
+                return null;
+            }
+        };
+
+        window.saveCut = async () => {
+            if (!window.isAuthReady) {
+                window.displayMessage("El sistema aún no está listo. Espera un momento.", 'error');
+                return;
+            }
+
+            const selectElement = document.getElementById('employeeSelect');
+            const selectedEmployee = selectElement.value;
+
+            if (!selectedEmployee) {
+                window.displayMessage("Por favor, selecciona un empleado antes de guardar.", 'error');
+                return;
+            }
+
+            const ancho = parseFloat(document.getElementById('windowWidth').value);
+            const alto = parseFloat(document.getElementById('windowHeight').value);
+
+            if (isNaN(ancho) || ancho <= 0 || isNaN(alto) || alto <= 0) {
+                window.displayMessage("Asegúrate de que Ancho y Alto son valores válidos.", 'error');
+                return;
+            }
+
+            const cuts = window.getCalculatedCuts(ancho, alto);
+
+            if (!cuts) {
+                window.displayMessage("Error al calcular las medidas para guardar.", 'error');
+                return;
+            }
+
+            if (!window.db) {
+                window.displayMessage("Guardar historial no está disponible (Falta configuración de Firebase).", 'warning');
+                return;
+            }
+
+            // Guardamos la precisión de los flotantes (usando el formatter de 4 decimales)
+            const cutData = {
+                employee: selectedEmployee,
+                ancho: parseFloat(window.precisionFormatter.format(ancho)),
+                alto: parseFloat(window.precisionFormatter.format(alto)),
+                contramarco: parseFloat(window.precisionFormatter.format(cuts.contramarco)),
+                cabezalUmbral: parseFloat(window.precisionFormatter.format(cuts.cabezalUmbral)),
+                silla: parseFloat(window.precisionFormatter.format(cuts.silla)),
+                intermedia: parseFloat(window.precisionFormatter.format(cuts.intermedia)),
+                chapaHoja: parseFloat(window.precisionFormatter.format(cuts.chapaHoja)),
+                timestamp: new Date().getTime(), // Usar timestamp para ordenar
+                userId: window.userId,
+            };
+
+            const cutsCollectionRef = collection(window.db, `artifacts/${window.appId}/public/data/window_cuts`);
+
+            try {
+                await addDoc(cutsCollectionRef, cutData);
+                window.displayMessage(`Cálculo guardado exitosamente para ${selectedEmployee}.`, 'success');
+            } catch (error) {
+                console.error("Error writing document: ", error);
+                window.displayMessage("Error al guardar el cálculo: " + error.message, 'error');
+            }
+        };
+
+        window.loadCuts = () => {
+            if (!window.isAuthReady || !window.db) {
+                if (window.isAuthReady) {
+                    const recordsTableBody = document.getElementById('recordsTableBody');
+                    recordsTableBody.innerHTML = '<tr><td colspan="8" class="p-4 text-center text-gray-500">Historial no disponible sin conexión a la base de datos.</td></tr>';
+                    document.getElementById('recordCount').textContent = '0';
+                }
+                return;
+            }
+
+            const cutsCollectionRef = collection(window.db, `artifacts/${window.appId}/public/data/window_cuts`);
+            // Query: ordenar por la fecha y hora más reciente (descendente)
+            const q = query(cutsCollectionRef, orderBy("timestamp", "desc"));
+
+            // Listener en tiempo real
+            onSnapshot(q, (snapshot) => {
+                const recordsTableBody = document.getElementById('recordsTableBody');
+                recordsTableBody.innerHTML = ''; // Limpiar la tabla
+
+                if (snapshot.size === 0) {
+                    recordsTableBody.innerHTML = '<tr><td colspan="8" class="p-4 text-center text-gray-500">No hay cortes registrados.</td></tr>';
+                }
+
+                snapshot.forEach((doc) => {
+                    const data = doc.data();
+                    const date = new Date(data.timestamp);
+                    const formattedDate = date.toLocaleDateString('es-CO');
+                    const formattedTime = date.toLocaleTimeString('es-CO');
+
+                    // --- USAR window.dimensionFormatter (2 decimales) PARA MOSTRAR ---
+                    const row = document.createElement('tr');
+                    row.className = 'border-b hover:bg-sky-50 transition duration-150';
+                    row.innerHTML = `
+                        <td class="px-2 py-3 whitespace-nowrap text-sm font-medium text-gray-900">${data.employee}</td>
+                        <td class="px-2 py-3 whitespace-nowrap text-sm text-gray-500">
+                            ${window.dimensionFormatter.format(data.ancho)} x ${window.dimensionFormatter.format(data.alto)}
+                        </td>
+                        <td class="px-2 py-3 whitespace-nowrap text-sm text-gray-900 font-mono text-red-600">${window.dimensionFormatter.format(data.contramarco)}</td>
+                        <td class="px-2 py-3 whitespace-nowrap text-sm text-gray-900 font-mono text-red-600">${window.dimensionFormatter.format(data.cabezalUmbral)}</td>
+                        <td class="px-2 py-3 whitespace-nowrap text-sm text-gray-900 font-mono text-red-600">${window.dimensionFormatter.format(data.silla)}</td>
+                        <td class="px-2 py-3 whitespace-nowrap text-sm text-gray-900 font-mono text-red-600">${window.dimensionFormatter.format(data.intermedia)}</td>
+                        <td class="px-2 py-3 whitespace-nowrap text-sm text-gray-900 font-mono text-red-600">${window.dimensionFormatter.format(data.chapaHoja)}</td>
+                        <td class="px-2 py-3 whitespace-nowrap text-sm text-gray-500">${formattedDate}<br>${formattedTime}</td>
+                    `;
+                    recordsTableBody.appendChild(row);
+                });
+
+                // Actualizar el contador de registros
+                document.getElementById('recordCount').textContent = snapshot.size;
+            }, (error) => {
+                console.error("Error fetching documents:", error);
+                window.displayMessage("Error al cargar el historial: " + error.message, 'error');
+            });
+        };
+
+        // =========================================================================
+        // FUNCIONES DE UTILIDAD (Mensajes y Vistas)
+        // =========================================================================
+
+        window.displayMessage = (message, type) => {
+            const messageBox = document.getElementById('systemMessage');
+            let bgColor, textColor;
+            if (type === 'error') {
+                bgColor = 'bg-red-500';
+                textColor = 'text-white';
+            } else if (type === 'success') {
+                bgColor = 'bg-green-500';
+                textColor = 'text-white';
+            } else {
+                 bgColor = 'bg-yellow-500';
+                textColor = 'text-gray-800';
+            }
+
+            messageBox.innerHTML = `<p class="font-semibold">${message}</p>`;
+            messageBox.className = `p-3 rounded-lg fixed bottom-4 right-4 z-50 shadow-xl transition-opacity duration-300 ${bgColor} ${textColor}`;
+            messageBox.style.opacity = '1';
+
+            setTimeout(() => {
+                messageBox.style.opacity = '0';
+            }, 5000);
+        };
+
+        window.showView = (viewName) => {
+            document.getElementById('calculatorView').classList.add('hidden');
+            document.getElementById('recordsView').classList.add('hidden');
+
+            document.getElementById('tabCalculator').classList.remove('bg-sky-600', 'text-white');
+            document.getElementById('tabRecords').classList.remove('bg-sky-600', 'text-white');
+
+            if (viewName === 'calculator') {
+                document.getElementById('calculatorView').classList.remove('hidden');
+                document.getElementById('tabCalculator').classList.add('bg-sky-600', 'text-white');
+                window.calculateCuts(); // Recalcular al volver
+            } else if (viewName === 'records') {
+                document.getElementById('recordsView').classList.remove('hidden');
+                document.getElementById('tabRecords').classList.add('bg-sky-600', 'text-white');
+                // loadCuts() ya se llama en el onAuthStateChanged y es un listener en tiempo real
+            }
+        };
+
+        // =========================================================================
+        // LÓGICA DE CÁLCULO (Reutilizada del archivo anterior)
+        // =========================================================================
+        window.calculateCuts = () => {
+            const ancho = parseFloat(document.getElementById('windowWidth').value);
+            const alto = parseFloat(document.getElementById('windowHeight').value);
+
+            const errorMessageDiv = document.getElementById('errorMessage');
+
+            const isValid = !isNaN(ancho) && ancho > 0 &&
+                            !isNaN(alto) && alto > 0;
+
+            const results = {
+                contramarco: document.getElementById('valContramarco'),
+                cabezalUmbral: document.getElementById('valCabezalUmbral'),
+                silla: document.getElementById('valSilla'),
+                intermedia: document.getElementById('valIntermedia'),
+                chapaHoja: document.getElementById('valChapaHoja')
+            };
+
+            if (!isValid) {
+                Object.values(results).forEach(el => el.textContent = '0.00');
+                errorMessageDiv.classList.remove('hidden');
+                return;
+            }
+
+            errorMessageDiv.classList.add('hidden');
+
+            const cuts = window.getCalculatedCuts(ancho, alto);
+
+            if (cuts) {
+                // Aquí usamos dimensionFormatter (2 decimales) solo para la visualización en la calculadora
+                results.contramarco.textContent = window.dimensionFormatter.format(cuts.contramarco);
+                results.cabezalUmbral.textContent = window.dimensionFormatter.format(cuts.cabezalUmbral);
+                results.silla.textContent = window.dimensionFormatter.format(cuts.silla);
+                results.intermedia.textContent = window.dimensionFormatter.format(cuts.intermedia);
+                results.chapaHoja.textContent = window.dimensionFormatter.format(cuts.chapaHoja);
+            } else {
+                 Object.values(results).forEach(el => el.textContent = 'ERROR');
+                 errorMessageDiv.classList.remove('hidden');
+            }
+        };
+
+        // Run initialization on load
+        window.onload = function() {
+            initializeFirebase();
+            window.showView('calculator'); // Mostrar la calculadora por defecto
+        };
+
+    </script>
+</head>
+<body class="min-h-screen flex items-center justify-center p-4">
+
+    <!-- System Message Box (for save/error feedback) -->
+    <div id="systemMessage" class="opacity-0 transition-opacity duration-300"></div>
+
+    <!-- Main Card Container --><div class="w-full max-w-4xl bg-white shadow-2xl rounded-xl p-6 md:p-10 border-t-4 border-sky-500">
+
+        <header class="text-center mb-6">
+            <h1 class="text-3xl font-extrabold text-gray-800">Calculadora de Cortes de Ventanas</h1>
+        </header>
+
+        <!-- Tab Navigation -->
+        <div class="flex border-b border-gray-200 mb-6">
+            <button id="tabCalculator" onclick="showView('calculator')" 
+                    class="px-6 py-3 font-semibold text-lg rounded-t-lg transition-colors bg-sky-600 text-white">
+                Calculadora
+            </button>
+            <button id="tabRecords" onclick="showView('records')" 
+                    class="px-6 py-3 font-semibold text-lg rounded-t-lg text-gray-600 hover:bg-gray-100 transition-colors">
+                Historial (<span id="recordCount">0</span>)
+            </button>
+        </div>
+
+        <!-- ============================================== -->
+        <!-- VIEW 1: CALCULATOR -->
+        <!-- ============================================== -->
+        <div id="calculatorView" class="space-y-6">
+
+            <!-- Employee Selection Section -->
+            <div class="p-4 bg-gray-50 rounded-lg shadow-inner border border-gray-200">
+                <label for="employeeSelect" class="block text-sm font-medium text-gray-700 mb-2">Selección de Empleado</label>
+                <select id="employeeSelect" 
+                        class="block w-full px-4 py-2 border border-gray-300 rounded-lg text-gray-900 transition duration-150 ease-in-out focus:ring-sky-500 focus:border-sky-500">
+                    <option value="" disabled selected>Selecciona un empleado</option>
+                    <option value="Juan Carlos">Juan Carlos</option>
+                    <option value="Ronaldo">Ronaldo</option>
+                    <option value="Juan Yuvani">Juan Yuvani</option>
+                    <option value="Michael">Michael</option>
+                    <option value="Jenniffer">Jenniffer</option>
+                    <option value="Ronald">Ronald</option>
+                    <option value="Lorena">Lorena</option>
+                </select>
+            </div>
+
+            <!-- Input Fields Container --><div class="space-y-6 mb-8">
+                <!-- Dimensiones (Ancho y Alto) --><div class="grid grid-cols-2 gap-4">
+                    <div>
+                        <label for="windowWidth" class="block text-sm font-medium text-gray-700 mb-1">Ancho (cm)</label>
+                        <input type="number" id="windowWidth" min="0.1" value="100" step="0.1"
+                               class="block w-full px-4 py-2 border border-gray-300 rounded-lg text-gray-900 placeholder-gray-400 transition duration-150 ease-in-out"
+                               placeholder="100" oninput="calculateCuts()">
+                    </div>
+                    <div>
+                        <label for="windowHeight" class="block text-sm font-medium text-gray-700 mb-1">Alto (cm)</label>
+                        <input type="number" id="windowHeight" min="0.1" value="100" step="0.1"
+                               class="block w-full px-4 py-2 border border-gray-300 rounded-lg text-gray-900 placeholder-gray-400 transition duration-150 ease-in-out"
+                               placeholder="100" oninput="calculateCuts()">
+                    </div>
+                </div>
+            </div>
+
+            <!-- Results Section (Celeste / Sky Blue Tone) --><div class="pt-6">
+                <h2 class="text-xl font-semibold mb-4 text-sky-700">Valores de Corte (Resultados)</h2>
+
+                <!-- Medidas de Corte --><div class="bg-sky-50 p-4 rounded-lg mb-6 shadow-md border border-sky-200">
+                    <h3 class="text-lg font-bold mb-3 text-sky-600">Medidas de Corte (cm)</h3>
+                    <div class="grid grid-cols-2 gap-y-3 gap-x-4 text-gray-800">
+                        <div class="flex justify-between font-medium">
+                            <span>Contramarco:</span> <span id="valContramarco" class="cut-value text-xl">0.00</span>
+                        </div>
+                        <div class="flex justify-between font-medium">
+                            <span>Cabezal y Umbral:</span> <span id="valCabezalUmbral" class="cut-value text-xl">0.00</span>
+                        </div>
+                        <div class="flex justify-between font-medium">
+                            <span>Silla:</span> <span id="valSilla" class="cut-value text-xl">0.00</span>
+                        </div>
+                        <div class="flex justify-between font-medium">
+                            <span>Intermedia:</span> <span id="valIntermedia" class="cut-value text-xl">0.00</span>
+                        </div>
+                        <div class="flex justify-between font-medium">
+                            <span>Chapa y Hoja:</span> <span id="valChapaHoja" class="cut-value text-xl">0.00</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Save Button -->
+                <button onclick="saveCut()"
+                        class="w-full py-3 bg-red-600 text-white font-bold rounded-lg shadow-lg hover:bg-red-700 transition duration-150 transform hover:scale-[1.01] disabled:opacity-50">
+                    Guardar Corte
+                </button>
+            </div>
+
+            <!-- Error Message Box --><div id="errorMessage" class="hidden mt-4 p-3 bg-red-100 border border-red-400 text-red-700 rounded-lg" role="alert">
+                <p><strong>Error:</strong> Por favor, ingresa valores numéricos válidos y mayores a cero para el Ancho y el Alto.</p>
+            </div>
+
+        </div>
+
+        <!-- ============================================== -->
+        <!-- VIEW 2: RECORDS / HISTORIAL -->
+        <!-- ============================================== -->
+        <div id="recordsView" class="hidden">
+            <h2 class="text-2xl font-bold text-gray-800 mb-4">Historial de Cortes Guardados</h2>
+
+            <div class="overflow-x-auto shadow-md rounded-lg">
+                <table class="min-w-full divide-y divide-gray-200">
+                    <thead class="bg-sky-100">
+                        <tr>
+                            <th class="px-2 py-3 text-left text-xs font-medium text-sky-800 uppercase tracking-wider w-1/6">Empleado</th>
+                            <th class="px-2 py-3 text-left text-xs font-medium text-sky-800 uppercase tracking-wider">Dimensiones</th>
+                            <th class="px-2 py-3 text-left text-xs font-medium text-sky-800 uppercase tracking-wider">Contramarco</th>
+                            <th class="px-2 py-3 text-left text-xs font-medium text-sky-800 uppercase tracking-wider">Cab/Umb</th>
+                            <th class="px-2 py-3 text-left text-xs font-medium text-sky-800 uppercase tracking-wider">Silla</th>
+                            <th class="px-2 py-3 text-left text-xs font-medium text-sky-800 uppercase tracking-wider">Intermedia</th>
+                            <th class="px-2 py-3 text-left text-xs font-medium text-sky-800 uppercase tracking-wider">Chapa/Hoja</th>
+                            <th class="px-2 py-3 text-left text-xs font-medium text-sky-800 uppercase tracking-wider w-1/5">Fecha/Hora</th>
+                        </tr>
+                    </thead>
+                    <tbody id="recordsTableBody" class="bg-white divide-y divide-gray-200">
+                        <!-- Records will be injected here by loadCuts() -->
+                        <tr>
+                            <td colspan="8" class="p-4 text-center text-gray-500">Cargando historial...</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+
+        </div>
+
+    </div>
+    <script>
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.register('service-worker.js')
+          .then(() => console.log('✅ Service Worker registrado'))
+          .catch((err) => console.error('❌ Error al registrar Service Worker', err));
+      }
+    </script>
+</body>
+</html>
